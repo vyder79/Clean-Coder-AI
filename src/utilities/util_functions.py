@@ -1,6 +1,4 @@
-import re
 import os
-import xml.etree.ElementTree as ET
 import base64
 import requests
 from src.utilities.start_work_functions import file_folder_ignored, Work
@@ -8,17 +6,19 @@ from src.utilities.print_formatters import print_formatted
 from dotenv import load_dotenv, find_dotenv
 from todoist_api_python.api import TodoistAPI
 from langchain_core.messages import HumanMessage, ToolMessage
+from langchain_core.load import dumps, loads
+import json
 import click
 
 
 load_dotenv(find_dotenv())
 work_dir = os.getenv("WORK_DIR")
 log_file_path = os.getenv("LOG_FILE")
-todoist_api = TodoistAPI(os.getenv('TODOIST_API_KEY'))
-PROJECT_ID = os.getenv('TODOIST_PROJECT_ID')
+todoist_api = TodoistAPI(os.getenv("TODOIST_API_KEY"))
+PROJECT_ID = os.getenv("TODOIST_PROJECT_ID")
 
 
-TOOL_NOT_EXECUTED_WORD = "Tool not been executed. "
+TOOL_NOT_EXECUTED_WORD = "Tool haven't been executed. "
 WRONG_TOOL_CALL_WORD = "Wrong tool call. "
 
 storyfile_template = """<This is the story of your project for a frontend feedback agent. Modify it according to commentaries provided in <> brackets.>
@@ -46,55 +46,42 @@ For being logged in as admin user, use username="frontend.feedback@admin", passw
 
 
 def check_file_contents(files, work_dir, line_numbers=True):
-    file_contents = f"Files shown: {files}\n\n"
+    """
+    Retrieves and formats the contents of multiple files with their filenames as headers.
+    Can include line numbers in the output for easier reference when modifying code.
+    """
+
+    file_contents = f"Files shown: {[str(f) for f in files]}\n\n"
     for file_name in files:
-        file_content = watch_file(file_name, work_dir, line_numbers)
+        file_content = watch_file(file_name.filename, work_dir, line_numbers)
         file_contents += file_content + "\n\n###\n\n"
 
     return file_contents
 
 
 def watch_file(filename, work_dir, line_numbers=True):
+    """Read and format a single file's content with optional line numbers."""
     if file_folder_ignored(filename):
         return "You are not allowed to work with this file."
     try:
-        with open(join_paths(work_dir, filename), 'r', encoding='utf-8') as file:
+        with open(join_paths(work_dir, filename), "r", encoding="utf-8") as file:
             lines = file.readlines()
     except FileNotFoundError:
         return "File not exists."
     if line_numbers:
-        formatted_lines = [f"{i + 1}|{line[:-1]} |{i+1}\n" for i, line in enumerate(lines)]
+        formatted_lines = [f"{i + 1}|{line.rstrip()} |{i+1}\n" for i, line in enumerate(lines)]
     else:
-        formatted_lines = [f"{line[:-1]}\n" for line in lines]
+        formatted_lines = [f"{line.rstrip()}\n" for line in lines]
     file_content = "".join(formatted_lines)
     file_content = filename + ":\n\n" + file_content
 
     return file_content
 
 
-def find_tool_xml(input_str):
-    match = re.search('```xml(.*?)```', input_str, re.DOTALL)
-    if match:
-        root = ET.fromstring(match.group(1).strip())
-        tool = root.find('tool').text.strip()
-        tool_input_element = root.find('tool_input')
-        tool_input = {}
-        for child in tool_input_element:
-            child.text = child.text.strip()
-            if list(child):
-                tool_input[child.tag] = [item.text for item in child]
-            else:
-                tool_input[child.tag] = child.text
-        # output = {child.tag: child.text for child in root}
-        return {"tool": tool, "tool_input": tool_input}
-    else:
-        return None
-
-
 def check_application_logs():
     """Check out logs to see if application works correctly."""
     try:
-        with open(log_file_path, 'r') as file:
+        with open(log_file_path, "r") as file:
             logs = file.read()
         if logs.strip().endswith("No messages found"):
             print("Logs are correct")
@@ -105,44 +92,69 @@ def check_application_logs():
         return f"{type(e).__name__}: {e}"
 
 
-def see_image(filename, work_dir):
-    with open(join_paths(work_dir, filename), 'rb') as image_file:
+def encode_image(filename, work_dir):
+    """Encode an image file to base64 string."""
+    with open(join_paths(work_dir, filename), "rb") as image_file:
         img_encoded = base64.b64encode(image_file.read()).decode("utf-8")
     return img_encoded
 
 
 def convert_images(image_paths):
+    """Convert multiple image paths to format suitable for AI models."""
     images = []
     for image_path in image_paths:
-        if not os.path.exists(join_paths(work_dir, image_path)):
-            print_formatted(f"Image not exists: {image_path}", color="yellow")
-            continue
-        images.extend([
-                 {"type": "text", "text": f"I###\n{image_path}"},
-                 {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{see_image(image_path, work_dir)}"}}
-             ])
+        images.extend(convert_image(image_path))
 
     return images
 
 
+def convert_image(image_path):
+    """Convert a single image path to format suitable for AI models."""
+    if not os.path.exists(join_paths(work_dir, image_path)):
+        print_formatted(f"Image not exists: {image_path}", color="yellow")
+        return
+    if image_path.split(".")[-1] not in ["png", "jpeg", "gif", "webp"]:
+        print_formatted(f"Image format not supported: {image_path}", color="yellow")
+        return
+    return [
+            {"type": "text", "text": f"I###\n{image_path}"},
+            {
+                "type": "image_url",
+                "image_url": {"url": f"data:image/png;base64,{encode_image(image_path, work_dir)}"},
+            },
+        ]
+
+
 def join_paths(*args):
-    leading_slash = '/' if args[0].startswith('/') else ''
-    joined = leading_slash + '/'.join(p.strip('/') for p in args)
+    """
+    Joins multiple path components while preserving leading slashes and normalizing the result.
+    Handles both absolute and relative paths correctly, ensuring consistent path formatting.
+    """
+    leading_slash = "/" if args[0].startswith("/") else ""
+    joined = leading_slash + "/".join(p.strip("/") for p in args)
     return os.path.normpath(joined)
 
 
 def get_joke():
+    """Fetch a programming joke from an external API."""
     try:
         response = requests.get("https://v2.jokeapi.dev/joke/Programming?type=single")
-        # response = requests.get("https://uselessfacts.jsph.pl//api/v2/facts/random")
+        # response = requests.get("https://uselessfacts.jsph.pl/api/v2/facts/random")
         joke = response.json()["joke"] + "\n"
-    except Exception as e:
-        joke = f"Failed to receive joke :/"
+    except Exception:
+        joke = "Failed to receive joke :/"
     return joke
 
 
 def list_directory_tree(work_dir):
+    """
+    Generate a visual tree representation of the directory structure.
+    Filters out ignored files and folders, and handles large directories gracefully.
+    """
     tree = []
+    # Normalize path to ensure it always ends with a slash in one line
+    work_dir = work_dir + os.sep if not work_dir.endswith(os.sep) else work_dir
+    
     for root, dirs, files in os.walk(work_dir):
         # Filter out forbidden directories and files
         dirs[:] = [d for d in dirs if not file_folder_ignored(d)]
@@ -177,6 +189,7 @@ def list_directory_tree(work_dir):
 
 
 def invoke_tool_native(tool_call, tools):
+    """Execute a tool call and return the result as a ToolMessage."""
     # convert string to real function
     tool_name_to_tool = {tool.name: tool for tool in tools}
     name = tool_call["name"]
@@ -187,6 +200,7 @@ def invoke_tool_native(tool_call, tools):
 
 
 def exchange_file_contents(state, files, work_dir):
+    """Update state messages by replacing old file contents with current file contents."""
     # Remove old one
     state["messages"] = [msg for msg in state["messages"] if not hasattr(msg, "contains_file_contents")]
     # Add new file contents
@@ -198,40 +212,82 @@ def exchange_file_contents(state, files, work_dir):
 
 
 def bad_tool_call_looped(state):
-    last_tool_messages = [m for m in state["messages"] if m.type == "tool"][-4:]
+    """
+    Return True after three consecutive tool messages that start with
+    WRONG_TOOL_CALL_WORD, signalling the agent is stuck and should ask
+    the human for help.
+    """
+    last_tool_messages = [m for m in state["messages"] if m.type == "tool"][-3:]
     tool_not_executed_msgs = [
         m for m in last_tool_messages if isinstance(m.content, str) and m.content.startswith(WRONG_TOOL_CALL_WORD)
     ]
-    if len(tool_not_executed_msgs) == 4:
-        print_formatted("Seems like AI been looped. Please suggest it how to introduce change correctly:", color="yellow")
+    if len(tool_not_executed_msgs) == 3:
+        print_formatted(
+            "Seems like AI been looped. Please suggest it how to introduce change correctly:", color="yellow"
+        )
         return True
 
 
 def create_frontend_feedback_story():
-    frontend_feedback_story_path = os.path.join(Work.dir(), '.clean_coder', 'frontend_feedback_story.txt')
+    """Create and open a frontend feedback story template file for user configuration."""
+    frontend_feedback_story_path = os.path.join(Work.dir(), ".clean_coder", "frontend_feedback_story.txt")
     if not os.path.exists(frontend_feedback_story_path):
-        with open(frontend_feedback_story_path, 'w') as file:
+        with open(frontend_feedback_story_path, "w") as file:
             file.write(storyfile_template)
         click.launch(frontend_feedback_story_path)
         input("Fulfill file with informations needed for a frontend feedback agent to know. Save file and hit Enter.")
 
 
 def read_coderrules():
-    project_rules_path = os.path.join(Work.dir(), '.coderrules')
+    project_rules_path = os.path.join(Work.dir(), ".coderrules")
     if not os.path.exists(project_rules_path):
         return create_coderrules(project_rules_path)
-    with open(project_rules_path, 'r') as file:
+    with open(project_rules_path, "r") as file:
         return file.read()
 
 
 def create_coderrules(coderrules_path):
-    print_formatted("(Optional) Describe your project rules and structure to give AI more context about it. Learn how to do it: https://clean-coder.dev/features/coderrules/. ", color="light_blue")
+    print_formatted(
+        "(Optional) Describe your project rules and structure to give AI more context about it. Learn how to do it: https://clean-coder.dev/features/coderrules/. ",
+        color="light_blue",
+    )
     rules = input()
-    with open(coderrules_path, 'w', encoding='utf-8') as file:
+    with open(coderrules_path, "w", encoding="utf-8") as file:
         file.write(rules)
-    print_formatted(f"Project rules saved. You can edit it in .coderrules file.", color="green")
+    print_formatted("Project rules saved. You can edit it in .coderrules file.", color="green")
     return rules
 
 
-if __name__ == '__main__':
+def load_prompt(prompt_name):
+    """Load a prompt file
+
+    prompt_name: name of the prompt file, without .prompt extension.
+    """
+    parent_dir = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+    prompt_path = os.path.join(parent_dir, "prompts", f"{prompt_name}.prompt")
+    with open(prompt_path, "r") as f:
+        return f.read()
+
+def save_state_history_to_disk(state, messages_path):
+    """Save messages from state to disk."""
+    # remove system message
+    messages = state["messages"][1:]
+    messages_string = dumps(messages)
+    with open(messages_path, "w") as f:
+        json.dump(messages_string, f)
+
+
+def load_state_history_from_disk(messages_path):
+    """Read messages saved by `save_state_history_to_disk` and recreate them.
+
+    Returns an empty list when file does not exist.
+    """
+    if not os.path.exists(messages_path):
+        return []
+    with open(messages_path, "r") as f:
+        messages_string = json.load(f)
+    return loads(messages_string)
+
+
+if __name__ == "__main__":
     print(list_directory_tree(Work.dir()))

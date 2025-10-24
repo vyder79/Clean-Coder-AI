@@ -1,13 +1,10 @@
 """
 In manager_utils.py we are placing all functions used by manager agent only, which are not tools.
 """
-
-from langchain_openai.chat_models import ChatOpenAI
-from langchain_community.chat_models import ChatOllama
-from langchain_anthropic import ChatAnthropic
+# imports
 from langchain_core.messages import HumanMessage, SystemMessage, ToolMessage, AIMessage
-from src.utilities.llms import init_llms
-from src.utilities.util_functions import join_paths, read_coderrules, list_directory_tree
+from src.utilities.llms import init_llms_medium_intelligence
+from src.utilities.util_functions import join_paths, read_coderrules, list_directory_tree, load_prompt
 from src.utilities.start_project_functions import create_project_plan_file
 from langchain_core.output_parsers import StrOutputParser
 from langchain_core.prompts import PromptTemplate
@@ -17,42 +14,39 @@ import questionary
 import concurrent.futures
 from dotenv import load_dotenv, find_dotenv
 import os
-import concurrent.futures
-from dotenv import load_dotenv, find_dotenv
-import os
 import uuid
 import requests
 import json
 from requests.exceptions import HTTPError
 import warnings
+
 warnings.filterwarnings("ignore", category=DeprecationWarning)
 
 load_dotenv(find_dotenv())
 work_dir = os.getenv("WORK_DIR")
 load_dotenv(join_paths(work_dir, ".clean_coder/.env"))
-todoist_api_key = os.getenv('TODOIST_API_KEY')
-todoist_api = TodoistAPI(os.getenv('TODOIST_API_KEY'))
+todoist_api_key = os.getenv("TODOIST_API_KEY")
+todoist_api = TodoistAPI(os.getenv("TODOIST_API_KEY"))
 
-QUESTIONARY_STYLE = questionary.Style([
-    ('qmark', 'fg:magenta bold'),      # The '?' symbol
-    ('question', 'fg:white bold'),      # The question text
-    ('answer', 'fg:orange bold'),       # Selected answer
-    ('pointer', 'fg:green bold'),       # Selection pointer
-    ('highlighted', 'fg:green bold'),   # Highlighted choice
-    ('selected', 'fg:green bold'),      # Selected choice
-    ('separator', 'fg:magenta'),        # Separator between choices
-    ('instruction', 'fg:white'),        # Additional instructions
-])
+QUESTIONARY_STYLE = questionary.Style(
+    [
+        ("qmark", "fg:magenta bold"),  # The '?' symbol
+        ("question", "fg:white bold"),  # The question text
+        ("answer", "fg:orange bold"),  # Selected answer
+        ("pointer", "fg:green bold"),  # Selection pointer
+        ("highlighted", "fg:green bold"),  # Highlighted choice
+        ("selected", "fg:green bold"),  # Selected choice
+        ("separator", "fg:magenta"),  # Separator between choices
+        ("instruction", "fg:#FFD700"),  # Additional instructions now in golden yellow (hex color)
+    ]
+)
 
 
 
-parent_dir = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
-with open(f"{parent_dir}/prompts/actualize_progress_description.prompt", "r") as f:
-    actualize_progress_description_prompt_template = f.read()
-with open(f"{parent_dir}/prompts/manager_progress.prompt", "r") as f:
-    tasks_progress_template = f.read()
+actualize_progress_description_prompt_template = load_prompt("actualize_progress_description")
+tasks_progress_template = load_prompt("manager_progress")
 
-llms = init_llms(run_name="Progress description")
+llms = init_llms_medium_intelligence(run_name="Progress description")
 llm = llms[0].with_fallbacks(llms[1:])
 
 
@@ -72,17 +66,18 @@ def read_project_plan():
 
 
 def fetch_epics():
-    return todoist_api.get_sections(project_id=os.getenv('TODOIST_PROJECT_ID'))
+    return todoist_api.get_sections(project_id=os.getenv("TODOIST_PROJECT_ID"))
 
 
 def fetch_tasks():
-    return todoist_api.get_tasks(project_id=os.getenv('TODOIST_PROJECT_ID'))
+    return todoist_api.get_tasks(project_id=os.getenv("TODOIST_PROJECT_ID"))
 
 
 def store_project_id(proj_id):
     with open(join_paths(work_dir, ".clean_coder/.env"), "a") as f:
         f.write(f"TODOIST_PROJECT_ID={proj_id}\n")
     os.environ["TODOIST_PROJECT_ID"] = proj_id
+
 
 def get_project_tasks_and_epics():
     output_string = ""
@@ -107,17 +102,18 @@ def get_project_tasks_and_epics():
     tasks_without_epic = [task for task in tasks if task.section_id is None]
     if tasks_without_epic:
         output_string += "## Tasks without epic:\n\n"
-        output_string += "\n".join(
-            f"Task:\nid: {task.id}, \nName: {task.content}, \nDescription: \n'''{task.description}''', \nOrder: {task.order}\n"
-            for task in tasks_without_epic
-        )
-    output_string += "\n###\n"
-    if not tasks:
+
         output_string = "<empty>"
     return output_string
 
 
 def parse_project_tasks(tasks):
+    """
+    Build a markdown-style summary from Todoist task objects.
+
+    When no tasks exist, a placeholder sentence is returned so the caller
+    always receives a meaningful string.
+    """
     output_string = str()
     if tasks:
         output_string += "\n".join(
@@ -128,6 +124,26 @@ def parse_project_tasks(tasks):
         output_string += "No tasks planned yet.\n\n"
 
     return output_string
+
+
+def cleanup_research_histories() -> None:
+    """
+    Delete every file matching research_history_task_<id>.json inside
+    .clean_coder/research_histories when <id> is not among current
+    Todoist task IDs.
+    """
+    history_dir = join_paths(work_dir, ".clean_coder", "research_histories")
+    if not os.path.exists(history_dir):
+        return
+
+    active_ids = {str(t.id) for t in fetch_tasks()}
+
+    for fname in os.listdir(history_dir):
+        if fname.startswith("research_history_task_") and fname.endswith(".json"):
+            task_id = fname[len("research_history_task_") : -len(".json")]
+            if task_id not in active_ids:
+                os.remove(join_paths(history_dir, fname))
+
 
 
 def actualize_progress_description_file(task_name_description):
@@ -146,9 +162,10 @@ def actualize_progress_description_file(task_name_description):
 
 
 def read_progress_description():
+    """Reads and returns the current manager progress description from file."""
     file_path = os.path.join(work_dir, ".clean_coder", "manager_progress_description.txt")
     if not os.path.exists(file_path):
-        open(file_path, 'a').close()  # Creates file if it doesn't exist
+        open(file_path, "a").close()  # Creates file if it doesn't exist
         progress_description = "<empty>"
     else:
         with open(file_path, "r") as f:
@@ -157,20 +174,15 @@ def read_progress_description():
 
 
 def move_task(task_id, epic_id):
-    command = {
-        "type": "item_move",
-        "uuid": str(uuid.uuid4()),
-        "args": {
-            "id": task_id,
-            "section_id": epic_id
-        }
-    }
+    """Moves a Todoist task to a specified epic (section) by ID."""
+    command = {"type": "item_move", "uuid": str(uuid.uuid4()), "args": {"id": task_id, "section_id": epic_id}}
     commands_json = json.dumps([command])
-    response = requests.post(
+    requests.post(
         "https://api.todoist.com/sync/v9/sync",
         headers={"Authorization": f"Bearer {todoist_api_key}"},
-        data={"commands": commands_json}
+        data={"commands": commands_json},
     )
+
 
 def message_to_dict(message):
     """Convert a BaseMessage object to a dictionary."""
@@ -179,8 +191,9 @@ def message_to_dict(message):
         "content": message.content,
         "tool_calls": getattr(message, "tool_calls", None),  # Use getattr to handle cases where id might not exist
         "tool_call_id": getattr(message, "tool_call_id", None),
-        "attribute": getattr(message, "attribute", None)
+        "attribute": getattr(message, "attribute", None),
     }
+
 
 def dict_to_message(msg_dict):
     """Convert a dictionary back to a BaseMessage object."""
@@ -190,7 +203,9 @@ def dict_to_message(msg_dict):
     elif message_type == "ai":
         return AIMessage(type=msg_dict["type"], content=msg_dict["content"], tool_calls=msg_dict.get("tool_calls"))
     elif message_type == "tool":
-        return ToolMessage(type=msg_dict["type"], content=msg_dict["content"], tool_call_id=msg_dict.get("tool_call_id"))
+        return ToolMessage(
+            type=msg_dict["type"], content=msg_dict["content"], tool_call_id=msg_dict.get("tool_call_id")
+        )
 
 
 def create_todoist_project():
@@ -219,7 +234,7 @@ def setup_todoist_project():
     choice = questionary.select(
         "No Todoist project connected. Do you want to create a new project or use existing one?",
         choices=["Create new project", "Use existing project"],
-        style=QUESTIONARY_STYLE
+        style=QUESTIONARY_STYLE,
     ).ask()
 
     if choice == "Create new project":
@@ -227,55 +242,83 @@ def setup_todoist_project():
         store_project_id(new_proj_id)
     else:
         selected_project = questionary.select(
-            "Select a project to connect:",
-            choices=project_choices,
-            style=QUESTIONARY_STYLE
+            "Select a project to connect:", choices=project_choices, style=QUESTIONARY_STYLE
         ).ask()
         selected_project_id = selected_project.split("(ID:")[-1].strip(" )")
         store_project_id(selected_project_id)
 
-def prompt_user_if_planning_needed():
-    choice = questionary.select(
-        "Choose an option:",
-        choices=[
-            "Start/continue planning my project (Default)",
-            "Project is fully planned in Todoist, just execute tasks"
-        ],
-        style=QUESTIONARY_STYLE
-    ).ask()
-    return choice == "Start/continue planning my project (Default)"
+
+def ask_user_for_project_action():
+    """
+    Asks the user what action they want to perform for the project.
+    Returns one of: 'start_planning', 'execute_tasks', 'redescribe_project'.
+    """
+    choices = [
+        "Start/continue planning my project (Default)",
+        "Project is fully planned in Todoist, just execute tasks",
+        "Re-describe project",
+    ]
+    return questionary.select("Choose an option:", choices, style=QUESTIONARY_STYLE).ask()
+
+
+def redescribe_project_plan():
+    """
+    Prompts the user for a new project plan and clears the progress description completely.
+    """
+    # work_dir is already imported at module level
+    create_project_plan_file(work_dir)
+    with open(join_paths(work_dir, ".clean_coder", "manager_progress_description.txt"), "w") as f:
+        f.write("<empty>")
 
 
 def get_manager_messages(saved_messages_path):
+    """
+    Build or restore Manager’s message history, allowing the user to
+    choose between planning, execution-only, or full re-description.
+    The file will be overwritten on the first save, so no deletion is
+    necessary.
+    """
+
+    # ---------- default bootstrap messages ---------- #
     tasks = fetch_tasks()
+    default_msgs = [
+        HumanMessage(
+            content=tasks_progress_template.format(
+                tasks=parse_project_tasks(tasks),
+                progress_description=read_progress_description(),
+            ),
+            tasks_and_progress_message=True,
+        ),
+        HumanMessage(content=list_directory_tree(work_dir)),
+    ]
+
+    # ---------- load previous history if present ---------- #
     if os.path.exists(saved_messages_path):
-        # continue previous work
         with open(saved_messages_path, "r") as fp:
             messages = loads(json.load(fp))
     else:
-        # new start
-        project_tasks = parse_project_tasks(tasks)
-        progress_description = read_progress_description()
-        messages = [HumanMessage(
-            content=tasks_progress_template.format(tasks=project_tasks, progress_description=progress_description),
-            tasks_and_progress_message=True
-        ),
-        HumanMessage(content=list_directory_tree(work_dir))
-        ]
+        messages = default_msgs
 
-    # Add system message as first one and execution message if needed
+    # ---------- decide next action ---------- #
+    action = ask_user_for_project_action()
+
+    if action == "Project is fully planned in Todoist, just execute tasks":
+        messages.append(HumanMessage(content="Tasks are fully planned. Continuing with execution."))
+    elif action == "Re-describe project":
+        redescribe_project_plan()
+        messages = default_msgs
+
+    # ---------- prepend fresh system message ---------- #
     messages = [load_system_message()] + messages
-
-    # Determine if planning is needed based on existing tasks
-    do_planning = prompt_user_if_planning_needed() if tasks else True
-    
-    if not do_planning:
-        messages.append(HumanMessage(content="Tasks are completely done and all you need to do is to execute them."))
 
     return messages
 
 
 def actualize_tasks_list_and_progress_description(state):
+    """
+    Refresh the conversation state by inserting an up-to-date tasks /
+    progress message and removing the outdated one.
+    """
     # Remove old tasks message
     state["messages"] = [msg for msg in state["messages"] if not hasattr(msg, "tasks_and_progress_message")]
     # Add new message
@@ -284,22 +327,41 @@ def actualize_tasks_list_and_progress_description(state):
     progress_description = read_progress_description()
     tasks_and_progress_msg = HumanMessage(
         content=tasks_progress_template.format(tasks=project_tasks, progress_description=progress_description),
-        tasks_and_progress_message=True
+        tasks_and_progress_message=True,
     )
-    state["messages"].insert(1, tasks_and_progress_msg)
+    # Find the index of the last AI message with tool calls to insert the task list before it.
+    # Default to inserting before the last message if no such AI message is found.
+    insertion_index = -1
+    for i in range(len(state["messages"]) - 1, -1, -1):
+        msg = state["messages"][i]
+        if msg.type == "ai" and getattr(msg, "tool_calls", None):
+            insertion_index = i
+            break
+    
+    state["messages"].insert(insertion_index, tasks_and_progress_msg)
     return state
 
 
 def load_system_message():
-    with open(f"{parent_dir}/prompts/manager_system.prompt", "r") as f:
-        system_prompt_template = f.read()
+    """Loads and formats the system message for the manager agent."""
+    system_prompt_template = load_prompt("manager_system")
 
-    if os.path.exists(os.path.join(work_dir, '.clean_coder/project_plan.txt')):
+    if os.path.exists(os.path.join(work_dir, ".clean_coder/project_plan.txt")):
         project_plan = read_project_plan()
     else:
         project_plan = create_project_plan_file(work_dir)
 
-    return SystemMessage(content=system_prompt_template.format(
-            project_plan=project_plan,
-            project_rules=read_coderrules()
-    ))
+    return SystemMessage(
+        content=system_prompt_template.format(project_plan=project_plan, project_rules=read_coderrules())
+    )
+
+
+def research_second_task(task) -> None:
+    """Research provided task and add results to its description."""
+    from src.agents.researcher_agent import Researcher  # Import here to avoid circular imports
+
+    # Run researcher on task
+    researcher = Researcher(silent=True, task_id=task.id)
+    researcher.research_task(
+        f"{task.content}\n\n{task.description}"
+    )

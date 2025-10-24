@@ -1,29 +1,46 @@
 if __name__ == "__main__":
     from src.utilities.start_work_functions import print_ascii_logo
+
     print_ascii_logo()
 
 from dotenv import find_dotenv, load_dotenv
 from src.utilities.set_up_dotenv import set_up_env_manager, add_todoist_envs
 import os
+
 if not find_dotenv():
     set_up_env_manager()
 elif load_dotenv(find_dotenv()) and not os.getenv("TODOIST_API_KEY"):
     add_todoist_envs()
 
 from typing import TypedDict, Sequence
-from langchain_core.messages import BaseMessage, HumanMessage, ToolMessage
+from langchain_core.messages import BaseMessage, HumanMessage, AIMessage
 from langchain_core.load import dumps
 from langgraph.graph import StateGraph
 from src.tools.tools_project_manager import add_task, modify_task, finish_project_planning, reorder_tasks
-from src.tools.tools_coder_pipeline import prepare_list_dir_tool, prepare_see_file_tool, ask_human_tool
-from src.utilities.manager_utils import actualize_tasks_list_and_progress_description, setup_todoist_project_if_needed, get_manager_messages
-from src.utilities.langgraph_common_functions import call_model, call_tool, multiple_tools_msg, no_tools_msg, empty_message_msg
+from src.tools.tools_coder_pipeline import (
+    prepare_list_dir_tool, prepare_see_file_tool, see_image,
+    ask_human_tool, retrieve_files_by_semantic_query
+)
+from src.tools.rag.index_file_descriptions import prompt_index_project_files
+from src.utilities.util_functions import save_state_history_to_disk, join_paths, convert_image
+from src.utilities.manager_utils import (
+    actualize_tasks_list_and_progress_description,
+    setup_todoist_project_if_needed,
+    get_manager_messages,
+)
+from src.utilities.langgraph_common_functions import (
+    call_model,
+    call_tool,
+    multiple_tools_msg,
+    no_tools_msg,
+)
 from src.utilities.start_project_functions import set_up_dot_clean_coder_dir
-from src.utilities.util_functions import join_paths
-from src.utilities.llms import init_llms
+from src.utilities.llms import init_llms_medium_intelligence
 from src.utilities.print_formatters import print_formatted
+from src.tools.rag.retrieval import vdb_available
 import json
 import os
+import uuid
 
 
 class AgentState(TypedDict):
@@ -34,48 +51,75 @@ class Manager:
     def __init__(self):
         load_dotenv(find_dotenv())
         self.work_dir = os.getenv("WORK_DIR")
+        # initial project setup
         set_up_dot_clean_coder_dir(self.work_dir)
+        setup_todoist_project_if_needed()
+        prompt_index_project_files()
+
         self.tools = self.prepare_tools()
-        self.llms = init_llms(tools=self.tools, run_name="Manager")
+        self.llms = init_llms_medium_intelligence(tools=self.tools, run_name="Manager")
         self.manager = self.setup_workflow()
         self.saved_messages_path = join_paths(self.work_dir, ".clean_coder/manager_messages.json")
 
     def call_model_manager(self, state):
-        self.save_messages_to_disk(state)
+        save_state_history_to_disk(state, self.saved_messages_path)
         state = call_model(state, self.llms)
         state = self.cut_off_context(state)
-        state = call_tool(state, self.tools)
-        messages = [msg for msg in state["messages"] if msg.type == "ai"]
-        last_ai_message = messages[-1]
+
+        ai_messages = [msg for msg in state["messages"] if msg.type == "ai"]
+        last_ai_message = ai_messages[-1]
+        # in case model will return empty message (that strange thing happens for 3.5 and 3.7 sonnet after task execution),
+        # we will replace it with tool call message to go with next task
         if not last_ai_message.content and not last_ai_message.tool_calls:
             state["messages"].pop()
-            state["messages"].append(HumanMessage(content=empty_message_msg))
-        elif len(last_ai_message.tool_calls) == 0:
+            state["messages"].append(AIMessage(
+                content="Proceeding with next task.",
+                tool_calls=[
+                    {
+                        "name": "finish_project_planning",
+                        "args": {"dummy": "ok"},
+                        "id": str(uuid.uuid4()),
+                        "type": "tool_call",
+                    }
+                ]
+            ))
+        state = call_tool(state, self.tools)
+        if len(last_ai_message.tool_calls) == 0:
             state["messages"].append(HumanMessage(content=no_tools_msg))
-
+        for tool_call in last_ai_message.tool_calls:
+            if tool_call["name"] == "see_image":
+                state["messages"].append(HumanMessage(content=convert_image(tool_call["args"]["filename"])))
         state = actualize_tasks_list_and_progress_description(state)
         return state
+
 
     # Logic for conditional edges
     def after_agent_condition(self, state):
         last_message = state["messages"][-1]
         if last_message.content in (multiple_tools_msg, no_tools_msg):
             return "agent"
-        else:
-            return "tool"
+        return "tool"
 
     # just functions
     def cut_off_context(self, state):
+        """
+        Trims the message history in the state to keep only the most recent context for the agent.
+        Keeps the last ~30 messages, starting from the most recent 'ai' message, and always includes the system message at the beginning.
+        """
         approx_nr_msgs_to_save = 30
         if len(state["messages"]) > approx_nr_msgs_to_save:
             last_messages = state["messages"][-approx_nr_msgs_to_save:]
 
             # Find the index of the first 'ai' message from the end in the last 30 messages
-            ai_message_index_in_last_msgs = next((i for i, message in enumerate(last_messages) if message.type == "ai"), None)
+            ai_message_index_in_last_msgs = next(
+                (i for i, message in enumerate(last_messages) if message.type == "ai"), None
+            )
             # Calculate the actual index of the 'ai' message in the original list
             ai_message_index = len(state["messages"]) - approx_nr_msgs_to_save + ai_message_index_in_last_msgs
             # Collect all messages starting from the 'ai' message
-            last_messages_excluding_system = [msg for msg in state["messages"][ai_message_index:] if msg.type != "system"]
+            last_messages_excluding_system = [
+                msg for msg in state["messages"][ai_message_index:] if msg.type != "system"
+            ]
 
             system_message = state["messages"][0]
             state["messages"] = [system_message] + last_messages_excluding_system
@@ -96,11 +140,14 @@ class Manager:
             add_task,
             modify_task,
             reorder_tasks,
-            list_dir,
-            see_file,
             ask_human_tool,
             finish_project_planning,
+            list_dir,
+            see_file,
+            see_image,
         ]
+        if vdb_available():
+            tools.append(retrieve_files_by_semantic_query)
         return tools
 
     # workflow definition
@@ -112,9 +159,9 @@ class Manager:
         return manager_workflow.compile()
 
     def run(self):
+        """Start the Manager agent to plan and manage project tasks interactively."""
         print_formatted("😀 Hello! I'm Manager agent. Let's plan your project together!", color="green")
-        setup_todoist_project_if_needed()
-
+        
         messages = get_manager_messages(self.saved_messages_path)
         inputs = {"messages": messages}
         self.manager.invoke(inputs, {"recursion_limit": 1000})

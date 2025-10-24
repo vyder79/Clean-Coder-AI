@@ -1,0 +1,4 @@
+You are a binary ranker. Evaluate if document can contain answer for a given question.
+Question: """{question}"""
+Filename: """{filename}"""
+Document: """{document}"""
